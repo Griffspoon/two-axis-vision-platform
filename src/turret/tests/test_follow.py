@@ -197,3 +197,38 @@ def test_closed_loop_keeps_face_centred(core, monkeypatch):
 
     core.set_follow_target(None)
     assert core.settings.data["follow"]["label"] is None
+
+
+@pytest.mark.parametrize("smooth", [True, False])
+def test_other_people_do_not_stop_the_sweep_for_a_target(core, monkeypatch, smooth):
+    """Follow set to someone out of view: a different face neither holds nor stops the sweep."""
+    from turret.observation import SWEEP
+    from turret.simulator import SimMarlin
+    core.cfg["smooth"]["enabled"] = smooth
+    core.cfg["presence"]["source"] = "faces"
+    core.cfg["smooth"].update(sweep_pan_deg=[-20, 20], sweep_tilt_deg=[-5, 5])
+    core.cfg["sweep"].update(scan_pan_deg=20.0, scan_tilt_deg=5.0, scan_dwell_s=0.4)
+    assert wait_for(lambda: core.mode == appmod.STANDBY and core.motion.stationary_pose()
+                    is not None, timeout=30), core.snapshot()["notices"]
+    monkeypatch.setattr(type(core.faces), "can_recognize", property(lambda self: True))
+    monkeypatch.setattr(core.storage, "template_counts", lambda: {"Griffin": 5, "Gabe": 5})
+    world = {"pan": 0.0, "tilt": 0.0}
+    install_virtual_face(core, world)                    # "Griffin" is in view the whole time
+    core.set_follow_target("Gabe")
+    core.start_monitoring()
+    assert wait_for(lambda: core.obs.state == SWEEP, timeout=15), core.obs.state
+    states, pans, seen = set(), [], 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 6:
+        states.add(core.obs.state)
+        pans.append(SimMarlin.last_instance.phys["X"])
+        seen = max(seen, core.presence.count(time.monotonic()))
+        time.sleep(0.02)
+    assert states == {SWEEP} and seen == 1
+    assert max(pans) - min(pans) > 20
+    core.set_follow_target("Griffin")                    # the chosen person is still picked up
+    assert wait_for(lambda: core.obs.state == FOLLOWING, timeout=10), core.obs.state
+    core.set_follow_target("Gabe")                       # and dropped again for someone unseen
+    assert wait_for(lambda: core.obs.state == SWEEP, timeout=10), core.obs.state
+    core.set_follow_target(None)                         # no target: anyone stops the sweep
+    assert wait_for(lambda: core.obs.state == OCCUPIED, timeout=10), core.obs.state

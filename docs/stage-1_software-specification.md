@@ -80,7 +80,7 @@ Once both references are valid, move to the saved offsets, wait for motion compl
 |Idle watch|Hold the current pose. At monitoring start, start the empty-room timer if no person is visible.|Confirmed presence → Occupied. Empty-room timer expires → Sweep.|
 |Occupied|Keep the current camera pose while any confirmed body track is visible. Face visibility and identity are irrelevant.|When the last visible person is lost on fresh frames → Lost-person hold.|
 |Lost-person hold|Hold the exact last camera pose. Start the hold and empty-room deadlines from the last confirmed body observation. Show the countdown.|Confirmed presence → Occupied and cancel both deadlines. If still empty, start Sweep at the earlier deadline. Do not add the two delays together.|
-|Following target|A follow target is set and its face is recognised. Keep that face centred with continuous, bounded motion (see *Face follow* below). Doorway counting stays paused.|Target not seen for the follow-loss time → Lost-person hold, timed from the last sighting, or Occupied if another person is confirmed. Recognising the target from Idle watch, Occupied, Lost-person hold or Sweep → Following target.|
+|Following target|A follow target is set and its face is recognised. Keep that face centred with continuous, bounded motion (see *Face follow* below). Doorway counting stays paused.|Target not seen for the follow-loss time → Lost-person hold, timed from the last sighting, whether or not anyone else is in view. Recognising the target from Idle watch, Occupied, Lost-person hold or Sweep → Following target.|
 |Sweep|Pan back and forth without stopping across the span of the saved route, or the configured window around center when there is no route, with tilt moving slowly across its own range.|A person confirmed on fresh frames → brake and hold there as Occupied. With nobody visible, continue sweeping.|
 |Paused / fault|Cancel both timers and future preset moves. Keep preview available when possible.|On deliberate restart with valid camera and position, begin Idle watch or Occupied based on fresh observations.|
 
@@ -88,7 +88,7 @@ Once both references are valid, move to the saved offsets, wait for motion compl
 
 #### Face follow
 
-The operator chooses one enrolled person (section 7) as the follow target and can clear the choice at any time with **Stop following**. Following uses only a recognition that meets the section 7 rules; an ambiguous or unvalidated match is not the target.
+The operator chooses one enrolled person (section 7) as the follow target and can clear the choice at any time with **Stop following**. While a target is set, only that person counts as present for observation: anyone else neither starts Occupied nor stops or delays the sweep. Following uses only a recognition that meets the section 7 rules; an ambiguous or unvalidated match is not the target.
 
 1. **Look.** Use every fresh frame, including frames captured while the head is moving, together with the head angles at the moment of capture. Locate the target's face. A face that is briefly not recognised may still be used for a short, configurable time when it is the only one close to the predicted position. With the body detector on, the head area of the target's labelled body track may be used when the face is turned away (configurable).
 2. **Convert.** Turn the pixel offset from the crosshair into angles with a pinhole model of the lens: horizontal offset = atan((x − W/2) / f), with f = (W/2) / tan(HFOV/2), and likewise vertically. Add the head angles to get the target's direction in the room. The horizontal field of view is measured during commissioning, not taken from the datasheet.
@@ -190,7 +190,7 @@ Persist coverage transitions and periodically checkpoint the last verified proce
 |The target turns their back while their labelled body track stays visible|Following continues on the head area of the body track when body fallback is enabled; otherwise the follow-loss timer starts.|
 |The target leaves the view|After the follow-loss time the head holds, timed from the last sighting, then sweeps on the normal timers. Recognising the target again resumes following.|
 |The target walks past the edge of the travel envelope|The head stops at the limit and sends no move beyond it.|
-|Only an unenrolled person is in view while a target is set|No following. Normal Occupied behaviour applies.|
+|Only an unenrolled person is in view while a target is set|No following. That person does not count as present, so the sweep starts and continues until the target is recognised.|
 |Someone crosses the doorway line while the head is following|No ENTER or EXIT row is written, and the coverage report shows the period as paused.|
 
 **Manual control acceptance tests**

@@ -5,6 +5,7 @@ Revisions follow ASME Y14.35 drawing practice: Rev A is the first released desig
 ## [Unreleased]
 
 - **Changed (software):** Face follow and the room sweep now move continuously instead of stopping between looks (`src/turret/turret/smooth.py`). Verified in simulation; bench measurements to follow.
+- **Changed (software):** While a follow target is set, other people no longer stop the sweep; it continues until the target is recognised. Verified in simulation.
 - **Changed (software):** The body detector is off by default. Doorway counting needs `detector.enabled` set to `true`.
 - **Added (software):** Manual reference mode for running without Hall sensors, follow limits and a sweep window around center, faces-only presence, smooth hold-to-move, motor idle switch-off in the motor console, and `Setup Python.bat`.
 - **Fixed:** Re-exported `cad/step/` and `cad/stl/` from the top assembly. The earlier exports came from the part files and were missing the fastener through-holes in 105–111 and 201, which are cut in the assembly. The new exports have every hole the printed parts had.

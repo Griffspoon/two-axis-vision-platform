@@ -555,13 +555,20 @@ class AppCore:
             self.obs.pause("restarting after video recovery")
 
     # --------------------------------------------------------- observation
+    def _presence_holds(self, now: float) -> bool:
+        """Someone is here that the head should stop for.
+
+        With a follow target chosen, only that person counts (through
+        ``follower.seen``): other people never hold the head or delay the sweep."""
+        return self.follower.label is None and self.presence.present(now)
+
     def _observation_tick(self, now: float, stale: bool) -> None:
         if self.obs_start_after is not None:
             if stale:
                 return
             if now >= self.obs_start_after and self.motion.stationary_pose() is not None:
                 self.obs_start_after = None
-                self.obs.start(now, self.presence.present(now))
+                self.obs.start(now, self._presence_holds(now))
                 self._hist("observation", "start", f"Observation started in {self.obs.state}")
             return
         if not self.obs.active:
@@ -570,7 +577,7 @@ class AppCore:
         rolling = self.stream_mode == "sweep"
         at_settled = rolling or (self.sweep_phase != "moving" and self.motion.settled_mono is not None
                       and now >= self.motion.settled_mono + self._settle_s())
-        actions = self.obs.tick(now, stale=stale, present=self.presence.present(now),
+        actions = self.obs.tick(now, stale=stale, present=self._presence_holds(now),
                                 last_confirmed=self.presence.last_confirmed_mono,
                                 at_settled_viewpoint=at_settled,
                                 target_seen=self.follower.seen(now),
@@ -1468,7 +1475,7 @@ class AppCore:
 
         Follow acts while monitoring: when the face is recognised the head turns to
         keep it centred; when it has been out of view for follow.lost_s the normal
-        lost-person hold and sweep take over.
+        lost-person hold and sweep take over. The sweep ignores everyone else.
         """
         label = (label or "").strip() or None
         if label is not None:

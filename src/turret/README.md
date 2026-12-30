@@ -48,8 +48,9 @@ With nobody in view the head pans back and forth without stopping
 (`smooth.sweep_speed_deg_s`) while tilt drifts slowly across its own window.
 The window is the span of the saved route, or center ± the **Sweep window**
 set in the app when there is no route. When the target's face appears the head
-goes straight from the sweep into following. Any other face stops the sweep
-and the head holds there.
+goes straight from the sweep into following. While a target is set, other
+people do not stop the sweep. With no target set, any face stops the sweep and
+the head holds there.
 
 ## Body detector and doorway counting
 

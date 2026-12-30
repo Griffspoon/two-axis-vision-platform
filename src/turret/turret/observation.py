@@ -3,7 +3,8 @@
 When a follow target is set, seeing that person's face switches the machine
 to Following (the app keeps their face centred); losing them for
 ``follow.lost_s`` drops into the normal Lost-person hold, timed from the last
-sighting, which then sweeps as usual.
+sighting, which then sweeps as usual. While a target is set the app does not
+report other people as present, so they never stop the sweep.
 
 These classes are pure logic driven by monotonic timestamps so they can be
 tested without hardware. The application core feeds them and carries out the
