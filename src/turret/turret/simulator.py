@@ -19,7 +19,8 @@ class SimMarlin:
 
     def __init__(self, start_pan: float = 40.0, start_tilt: float = -15.0,
                  magnet_pan: float = 0.0, magnet_tilt: float = 0.0, zone_deg: float = 2.5,
-                 emergency_parser: bool = True, speed_scale: float = 1.0):
+                 emergency_parser: bool = True, speed_scale: float = 1.0, accel: float = 1500.0,
+                 start_delay: float = 0.1):
         self.phys = {"X": start_pan, "Y": start_tilt}     # true physical angle
         self.logical = {"X": 0.0, "Y": 0.0}               # Marlin's position
         self.magnet = {"X": magnet_pan, "Y": magnet_tilt}
@@ -27,6 +28,8 @@ class SimMarlin:
         self.absolute = True
         self.emergency_parser = emergency_parser
         self.speed_scale = speed_scale
+        self.accel = accel
+        self.start_delay = start_delay
         self.motors_enabled = False
         self._out: queue.Queue[bytes] = queue.Queue()
         self._cmds: queue.Queue[str] = queue.Queue()
@@ -100,32 +103,64 @@ class SimMarlin:
 
     # --------------------------------------------------------------- loops
     def _motion_loop(self) -> None:
+        """Marlin-like: accel-limited, look-ahead over queued moves, 100 ms wait
+        before the first of fewer than three moves."""
         last = time.monotonic()
+        speed = 0.0
+        idle = True
         while not self._closed:
-            time.sleep(0.003)
+            time.sleep(0.002)
             now = time.monotonic()
             dt = now - last
             last = now
             with self._lock:
-                if self._cur is None and self._moves:
-                    self._cur = self._moves.pop(0)
-                if self._cur is None:
+                if self._cur is None and not self._moves:
+                    speed, idle = 0.0, True
                     continue
-                m = self._cur
-                speed = m["feed"] / 60.0 * self.speed_scale     # deg/s
-                remaining = {a: m["target"][a] - self.logical[a] for a in "XY"}
-                dist = math.hypot(remaining["X"], remaining["Y"])
-                step = speed * dt
-                if dist <= step or dist < 1e-9:
-                    for a in "XY":
-                        self.phys[a] += remaining[a]
-                        self.logical[a] = m["target"][a]
-                    self._cur = None
-                else:
-                    for a in "XY":
-                        delta = remaining[a] / dist * step
+                if idle and self._cur is None and len(self._moves) < 3 \
+                        and now - self._moves[0]["t"] < self.start_delay:
+                    continue
+                if idle:
+                    idle, dt = False, 0.002
+                while dt > 1e-9:
+                    if self._cur is None:
+                        if not self._moves:
+                            speed = 0.0
+                            break
+                        self._cur = self._moves.pop(0)
+                    m = self._cur
+                    rem = [m["target"][a] - self.logical[a] for a in "XY"]
+                    dist = math.hypot(*rem)
+                    if dist < 1e-9:
+                        self._cur = None
+                        continue
+                    # distance until the path must stop: the queue's end or a reversal
+                    run, u, p = dist, (rem[0] / dist, rem[1] / dist), m["target"]
+                    for q in self._moves:
+                        d = [q["target"][a] - p[a] for a in "XY"]
+                        L = math.hypot(*d)
+                        if L > 1e-9:
+                            if (d[0] * u[0] + d[1] * u[1]) / L < 0.0:
+                                break
+                            u = (d[0] / L, d[1] / L)
+                            run += L
+                        p = q["target"]
+                    vmax = min(m["feed"] / 60.0 * self.speed_scale,
+                               math.sqrt(2.0 * self.accel * run))
+                    h = min(dt, 0.002)
+                    speed = min(vmax, speed + self.accel * h) if vmax > speed \
+                        else max(vmax, speed - 1.5 * self.accel * h)
+                    go = max(speed, 0.5) * h
+                    if go >= dist:
+                        h *= dist / go
+                        go = dist
+                        self._cur = None
+                    for i, a in enumerate("XY"):
+                        delta = rem[i] / dist * go
                         self.phys[a] += delta
-                        self.logical[a] += delta
+                        self.logical[a] = m["target"][a] if self._cur is None \
+                            else self.logical[a] + delta
+                    dt -= h
 
     def _cmd_loop(self) -> None:
         while not self._closed:
@@ -157,7 +192,7 @@ class SimMarlin:
                     if args.get(a) is not None:
                         tgt[a] = args[a] if self.absolute else tgt[a] + args[a]
                 self._planned = tgt
-                self._moves.append({"target": tgt, "feed": feed})
+                self._moves.append({"target": tgt, "feed": feed, "t": time.monotonic()})
                 self.motors_enabled = True
         elif cmd == "G90":
             self.absolute = True

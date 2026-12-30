@@ -5,10 +5,11 @@ Design rules taken from the specification:
 * One command owner. ``acquire(owner)`` returns a token; every request carries
   it. A new owner (mode change) invalidates everything queued or late from
   the previous one.
-* Every physical move is cut into short bounded segments, each followed by
-  ``M400``. Only one segment is ever in flight, so a Stop (or a lost USB link)
-  leaves at most one segment of residual travel. Stopping lets the current
-  segment finish, which keeps Marlin's step count trustworthy.
+* Moves are streamed as short segments with only ``smooth.lead_s`` of travel
+  queued (see ``smooth.py``), so a Stop (or a lost USB link) leaves only that
+  much residual travel. Marlin brakes at the end of the queue, which keeps its
+  step count trustworthy. With ``smooth.enabled`` false, and while homing,
+  each bounded segment is followed by ``M400`` instead.
 * ``M400`` acknowledgment means the planner finished. It does not detect
   missed steps, so positions are always shown as *estimates*.
 * Referencing is done host-side with M119: search toward the Hall edge in
@@ -26,7 +27,8 @@ import threading
 import time
 from typing import Callable
 
-from .config import AXES, motion_config_problems
+from .config import AXES, manual_reference, motion_config_problems
+from .smooth import PoseHistory, StreamPlanner, goto_velocity
 from .marlin import LinkError, MarlinLink, connect as marlin_connect, parse_m114, parse_m119
 
 
@@ -69,6 +71,7 @@ class MotionController:
         self._jobs: collections.deque = collections.deque()
         self._abort = False
         self._hold: dict | None = None
+        self.pose_history = PoseHistory()
         self._last_poll = 0.0
         self._running = True
         self._thread = threading.Thread(target=self._worker, name="motion", daemon=True)
@@ -81,6 +84,8 @@ class MotionController:
 
     def config_problems(self) -> list[str]:
         probs = motion_config_problems(self.cfg)
+        if manual_reference(self.cfg):
+            return probs
         for axis in AXES:
             h = self.cfg["axes"][axis]["homing"]
             try:
@@ -154,15 +159,26 @@ class MotionController:
                                       on_lost=lambda r: self._set_fault(f"controller connection lost: {r}"))
                 for g in c.get("startup_gcode", []):
                     link.send(g, timeout=c["response_timeout_s"])
+                manual = manual_reference(self.cfg)
+                if manual:
+                    # No Hall sensors: wherever the head is now becomes 0,0.
+                    link.send("G90", timeout=c["response_timeout_s"])
+                    link.send(self._g92_zero(), timeout=c["response_timeout_s"])
                 with self._lock:
                     self.link, self.port, self.firmware = link, port, link.firmware
                     self.fault = None
-                    self.referenced = {a: False for a in AXES}
-                    self.ref_status = {a: "not referenced" for a in AXES}
-                    self.pos = {a: None for a in AXES}
-                    self.settled_mono = None
+                    self.referenced = {a: manual for a in AXES}
+                    self.ref_status = {a: ("manual (connect position = 0)" if manual
+                                           else "not referenced") for a in AXES}
+                    self.pos = {a: (0.0 if manual else None) for a in AXES}
+                    self.pose_history.clear()
+                    self.settled_mono = time.monotonic() if manual else None
                     self.activity, self.stopping = "idle", False
+                self.update_limit_flags()
                 self.history("controller", "connected", f"Connected on {port} ({link.firmware})")
+                if manual:
+                    self.history("motion", "manual reference",
+                                 "Manual reference mode: the position at connect is pan 0, tilt 0")
                 done(True, f"Connected ({link.firmware})")
             except Exception as e:
                 self.last_error = str(e)
@@ -281,7 +297,39 @@ class MotionController:
                 self._set_fault("stop not confirmed in time; pose unknown")
 
     # ============================================================ requests
+    def _g92_zero(self) -> str:
+        return "G92 " + " ".join(f"{self.cfg['axes'][a]['letter']}0" for a in AXES)
+
+    def request_set_reference(self, token: int):
+        """Manual reference mode: make the current position pan 0, tilt 0 (G92)."""
+        if not manual_reference(self.cfg):
+            return False, "Set reference here is only for reference_mode \"manual\""
+        if not self.connected:
+            return False, "controller not connected"
+        if self.fault:
+            return False, f"fault: {self.fault} - reconnect first"
+        if self.stopping or self.activity != "idle" or self._hold is not None:
+            return False, "wait until the head has stopped"
+
+        def job():
+            self._send("G90")
+            self._send(self._g92_zero())
+            self.pose_history.clear()          # old angles were measured from the old zero
+            with self._lock:
+                for a in AXES:
+                    self.referenced[a] = True
+                    self.ref_status[a] = "manual (center = 0)"
+                    self.pos[a] = 0.0
+            self.update_limit_flags()
+            self.history("motion", "manual reference", "Current position set as pan 0, tilt 0")
+            return "current position is now pan 0, tilt 0"
+
+        return self._enqueue(token, "reference", job)
+
     def request_home(self, token: int, then_center: tuple[float, float] | None = None):
+        if manual_reference(self.cfg):
+            return False, ("no Hall sensors (reference_mode is \"manual\"): aim the camera with "
+                           "the manual controls and use Set current view as center")
         if not self.can_home():
             return False, "; ".join(self.blockers()) or "controller busy"
 
@@ -310,6 +358,97 @@ class MotionController:
             return False, "; ".join(self.blockers()) or "axes not referenced"
         return self._enqueue(token, label,
                              lambda: (self._goto(token, pan, tilt, label, speed), "arrived")[1])
+
+    # ---------------------------------------------------- continuous motion
+    @property
+    def smooth(self) -> bool:
+        return bool((self.cfg.get("smooth") or {}).get("enabled"))
+
+    def request_stream(self, token: int, label: str, velocity):
+        """Run ``velocity(planner) -> ((v_pan, v_tilt), accel) | None`` continuously.
+
+        None means "finished": the head brakes smoothly and the job ends."""
+        if not self.can_move():
+            return False, "; ".join(self.blockers()) or "axes not referenced"
+        return self._enqueue(token, label,
+                             lambda: (self._stream(token, velocity, "moving"), "finished")[1])
+
+    def pose_at(self, t: float) -> tuple[float, float] | None:
+        """Estimated head angles at a past instant, moving or not."""
+        pose = self.stationary_pose()
+        if pose is not None and self.settled_mono is not None and t >= self.settled_mono:
+            return pose
+        return self.pose_history.at(t)
+
+    def _stream(self, token: int, velocity, activity: str) -> None:
+        sc = self.cfg["smooth"]
+        lead = float(sc["lead_s"])
+        lim = tuple((float(self.cfg["axes"][a]["min_deg"]), float(self.cfg["axes"][a]["max_deg"]))
+                    for a in AXES)
+        px, ty = (self.cfg["axes"][a]["letter"] for a in AXES)
+        with self._lock:
+            self.activity = activity
+            self.settled_mono = None
+        pl = StreamPlanner((self.pos["pan"], self.pos["tilt"]), time.monotonic(), lim, sc,
+                           self.pose_history)
+        moved = False
+        synced = time.monotonic()
+        burst = 3
+        try:
+            while True:
+                self._check(token)
+                now = time.monotonic()
+                if moved and now - synced > float(sc["resync_s"]) and math.hypot(*pl.vel) < 2.0:
+                    # Practically still (a turnaround): very short segments are not timed
+                    # exactly by Marlin, so line the two clocks up again here.
+                    pl.vel = [0.0, 0.0]
+                    self._sync_stream(pl)
+                    synced, moved = time.monotonic(), False
+                    continue
+                if pl.t_end <= now:
+                    burst = 3               # Marlin waits 100 ms unless three moves are queued
+                pl.idle(now)
+                if pl.t_end - now > (lead if burst <= 0 else 2.5 * lead):
+                    time.sleep(min(0.01, pl.t_end - now - lead))
+                    continue
+                cmd = velocity(pl)
+                want, accel = cmd if cmd is not None else ((0.0, 0.0), sc["accel_deg_s2"])
+                if cmd is None and pl.at_rest:
+                    break
+                seg = pl.step(want, accel, pl.segment_s(want))
+                if seg is None:
+                    if moved and pl.t_end <= now:
+                        self._sync_stream(pl)       # at rest: correct any timing drift
+                        synced, moved = time.monotonic(), False
+                    time.sleep(0.005)
+                    continue
+                if seg == "merge":
+                    continue
+                if seg == "dwell":
+                    while time.monotonic() < pl.t_end:
+                        self._check(token)
+                        time.sleep(0.004)
+                    continue
+                self._send(f"G1 {px}{seg[0]:.4f} {ty}{seg[1]:.4f} F{seg[2] * 60.0:.1f}")
+                moved = True
+                burst -= 1
+                with self._lock:
+                    self.pos["pan"], self.pos["tilt"] = seg[0], seg[1]
+                self.update_limit_flags()
+        finally:
+            # also on Stop: only the short queue is left, and Marlin brakes at its end
+            if self.connected and not self.fault:
+                self._sync_stream(pl)
+
+    def _sync_stream(self, pl) -> None:
+        self._wait_motion(1.0)
+        pl.pos, pl.held_s = list(pl.sent), 0.0
+        with self._lock:
+            self.pos["pan"], self.pos["tilt"] = pl.pos
+        self._read_pos()
+        pl.t_end = time.monotonic()
+        self.pose_history.add(pl.t_end, *pl.pos)
+        self.update_limit_flags()
 
     def busy(self) -> bool:
         """Something queued, in flight, or a stop not yet confirmed."""
@@ -450,6 +589,23 @@ class MotionController:
         with self._lock:
             self.activity = "moving"
             self.settled_mono = None
+        if self.smooth:
+            a = [min(float(x), 400.0) for x in self.cfg["smooth"]["accel_deg_s2"]]
+
+            def velocity(pl):
+                want = goto_velocity((pan, tilt), pl, speed, min(a))
+                return None if want == (0.0, 0.0) else (want, a)
+
+            self._stream(token, velocity, "moving")
+            self._check(token)
+            self._send(f"G1 {px}{pan:.4f} {ty}{tilt:.4f} F600")      # land exactly on target
+            self._wait_motion(0.5)
+            with self._lock:
+                self.pos["pan"], self.pos["tilt"] = pan, tilt
+            self._read_pos()
+            self.pose_history.add(time.monotonic(), pan, tilt)
+            self.update_limit_flags()
+            return
         start_p, start_t = self.pos["pan"], self.pos["tilt"]
         dist = max(abs(pan - start_p), abs(tilt - start_t))
         n = max(1, int(math.ceil(dist / seg)))
@@ -643,8 +799,34 @@ class MotionController:
         self._abort = False
         return dict(h)
 
+    def _jog_stream(self, hold: dict) -> None:
+        """Held key/button: one continuous move until released, then a smooth stop."""
+        i = AXES.index(hold["axis"])
+        tmo = float(self.cfg["jog"]["heartbeat_timeout_s"])
+
+        def velocity(pl):
+            with self._lock:
+                h = self._hold
+                live = (h is not None and h["id"] == hold["id"] and h["token"] == self.epoch
+                        and time.monotonic() - h["beat"] <= tmo)
+                if not live and h is not None and h["id"] == hold["id"]:
+                    self._hold = None
+            if not live:
+                return None
+            want = [0.0, 0.0]
+            want[i] = hold["dir"] * hold["speed"]
+            return want, self.cfg["smooth"]["accel_deg_s2"]
+
+        self._stream(hold["token"], velocity, "jogging")
+
     def _jog_segment(self, hold: dict) -> None:
         try:
+            if self.smooth:
+                try:
+                    self._jog_stream(hold)
+                except Aborted:
+                    pass
+                return
             seg = hold["speed"] * float(self.cfg["jog"]["segment_s"])
             target = self._clamped_target(hold["axis"], hold["dir"] * seg)
             if target is None:

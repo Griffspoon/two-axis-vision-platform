@@ -354,6 +354,22 @@ class TurretGUI(tk.Tk):
         ttk.Button(ff, text="Follow", command=lambda: self._call(
             self.core.set_follow_target, self.follow_var.get())).pack(side="left", padx=2)
         ttk.Button(ff, text="Stop following", command=self._stop_follow).pack(side="left", padx=2)
+        fl = ttk.LabelFrame(t, text="Follow limits — how far face follow may turn either side of "
+                                    "center (manual moves are not limited by these)")
+        fl.pack(fill="x", pady=3)
+        fcfg = self.core.cfg["follow"]
+
+        def _fmt(v):
+            return "" if v is None else f"{float(v):g}"
+        self.follow_lim_pan = tk.StringVar(value=_fmt(fcfg.get("limit_pan_deg")))
+        self.follow_lim_tilt = tk.StringVar(value=_fmt(fcfg.get("limit_tilt_deg")))
+        ttk.Label(fl, text="Pan ±°").pack(side="left", padx=(4, 2))
+        ttk.Entry(fl, textvariable=self.follow_lim_pan, width=7).pack(side="left")
+        ttk.Label(fl, text="  Tilt ±°").pack(side="left", padx=(4, 2))
+        ttk.Entry(fl, textvariable=self.follow_lim_tilt, width=7).pack(side="left")
+        ttk.Button(fl, text="Apply", command=lambda: self._call(
+            self.core.set_follow_limits, self.follow_lim_pan.get(), self.follow_lim_tilt.get(),
+            ok="Follow limits saved")).pack(side="left", padx=6)
         self.follow_info = ttk.Label(t, text="", font=("TkFixedFont", 10), justify="left")
         self.follow_info.pack(fill="x")
         self.monitor_info = ttk.Label(t, text="", font=("TkFixedFont", 10), justify="left")
@@ -453,6 +469,36 @@ class TurretGUI(tk.Tk):
         ttk.Button(tf, text="Save timers", command=lambda: self._call(
             self.core.set_timers, self.hold_var.get(), self.idle_var.get(), ok="Timers saved")) \
             .grid(row=0, column=4, padx=4, pady=3)
+        swf = ttk.LabelFrame(t, text="Sweep window — with no saved route, the sweep scans this "
+                                     "far either side of center")
+        swf.pack(fill="x", pady=3)
+        scfg = self.core.cfg.get("sweep", {})
+        fcfg = self.core.cfg["follow"]
+
+        def _span(key_s, key_f):
+            v = scfg.get(key_s)
+            v = fcfg.get(key_f) if v is None else v
+            return "" if v is None else f"{float(v):g}"
+        self.sweep_pan_var = tk.StringVar(value=_span("scan_pan_deg", "limit_pan_deg"))
+        self.sweep_tilt_var = tk.StringVar(value=_span("scan_tilt_deg", "limit_tilt_deg"))
+        ttk.Label(swf, text="Pan ±°").grid(row=0, column=0, padx=4)
+        ttk.Entry(swf, textvariable=self.sweep_pan_var, width=7).grid(row=0, column=1)
+        ttk.Label(swf, text="Tilt ±°").grid(row=0, column=2, padx=4)
+        ttk.Entry(swf, textvariable=self.sweep_tilt_var, width=7).grid(row=0, column=3)
+        ttk.Button(swf, text="Apply", command=lambda: self._call(
+            self.core.set_sweep_window, self.sweep_pan_var.get(), self.sweep_tilt_var.get(),
+            ok="Sweep window saved")).grid(row=0, column=4, padx=4, pady=3)
+        ttk.Label(swf, foreground=GREY, text="Tilt 0 = pan-only sweep at center height.") \
+            .grid(row=0, column=5, padx=4, sticky="w")
+        self.faces_only_var = tk.BooleanVar(
+            value=str(self.core.cfg["presence"].get("source", "bodies")).lower() == "faces")
+
+        def _toggle_faces_only():
+            if not self._ok(self.core.set_presence_source, self.faces_only_var.get()):
+                self.faces_only_var.set(not self.faces_only_var.get())
+        ttk.Checkbutton(swf, text="Only stop for faces (ignore the green person boxes)",
+                        variable=self.faces_only_var, command=_toggle_faces_only) \
+            .grid(row=1, column=0, columnspan=6, sticky="w", padx=4, pady=(0, 3))
         self._route_working = []
         self._load_presets()
         self._load_route()

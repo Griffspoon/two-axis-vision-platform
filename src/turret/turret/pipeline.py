@@ -115,7 +115,7 @@ class VisionPipeline:
         if find_faces and self.faces is not None and self.faces.can_detect:
             every = max(1, int(rc.get("face_every_n_frames", 2)))
             if self._frame_count % every == 0:
-                rows = self.faces.detect_all(img)
+                rows = self.faces.detect_all(img, int(rc.get("face_detect_width", 640)))
                 self._last_faces = self._describe_faces(img, rows, rec_ok)
                 res.face_rows = rows
             res.faces = self._last_faces

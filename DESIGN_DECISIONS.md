@@ -111,10 +111,21 @@
 
 ---
 
+## Continuous tracking instead of move, stop, look
+
+**Chosen:** The host estimates the target's position and speed in the room and streams short overlapping `G1` segments, with about 0.12 s of travel queued in Marlin. The room sweep uses the same stream.
+**Considered:** Keeping one bounded move per settled frame; replacing the steppers with brushless gimbal motors or hobby servos.
+
+**Why:** The jerky motion came from the software, not the motors: the head came to a full stop between corrections, while one microstep is only about 0.02° on pan. In simulation the average error on a walking person fell from about 12° to 2.2°. Marlin still only receives position moves, and the short queue still limits how far the head can travel if the USB link drops.
+
+**Trade-off accepted:** Accuracy while moving depends on a camera delay that has to be tuned (`smooth.camera_latency_s`). The body detector is off by default to keep the frame rate up, so doorway counting has to be switched on when it is wanted.
+
+---
+
 ## Rejected approaches
 
 - **Custom controller firmware:** replaced by stock Marlin, with the host handling homing and limits.
 - **Separate MOSFET to switch the laser:** dropped in favour of a spare switched fan output, before the laser itself was removed.
 - **Belt drive on tilt:** replaced by the printed bevel pair (see the first decision).
-- **Velocity (PID) tracking:** the first software plan sent continuous velocity commands. The application instead makes one bounded position move per settled frame (move, wait for `M400`, look again). Marlin executes queued position moves, and bounded segments limit how far the head can travel if the USB link drops.
+- **One move per settled frame:** the first working version made a bounded move, waited for `M400`, then looked again. Replaced by continuous tracking (see that decision).
 

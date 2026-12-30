@@ -1,7 +1,9 @@
 __pycache__/
 .venv/
+.venv-*/
 data/
 data_demo/
 *.db
 *.db-wal
 *.db-shm
+setup_log_*.txt

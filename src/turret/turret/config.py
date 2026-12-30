@@ -43,7 +43,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "baud": 115200,
         "response_timeout_s": 2.0,
         "boot_wait_s": 6.0,
-        "startup_gcode": ["M211 S0", "M84 S0", "M121", "G90"],
+        "startup_gcode": ["M211 S0", "M84 S0", "M121", "G90",
+                          "M203 X200 Y200", "M201 X3000 Y3000", "M204 P1500 T1500"],
         "hall_poll_s": 0.5,
     },
     "axes": {
@@ -87,6 +88,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "homing_commissioned": False,   # true once the start region + homing path were verified
+    # "hall"   - reference both axes on the A3144 Hall sensors (Home and center).
+    # "manual" - no Hall sensors: on connect the head's current position becomes 0,0 and
+    #            "Set current view as center" re-zeroes both axes there. Travel limits
+    #            (min_deg/max_deg) are then measured from that center.
+    "reference_mode": "hall",
     "motion": {
         "goto_speed_deg_s": 30.0,
         "stop_confirm_timeout_s": 3.0,
@@ -106,6 +112,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "detector": {
         "manifest": "models/model_manifest.json",
+        "enabled": False,            # body detector; doorway entry/exit counting needs it on
         "detect_width": 640,
     },
     "tracking": {
@@ -127,6 +134,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "presence": {
         "confirm_frames": 2,
         "loss_s": 0.5,
+        # What counts as "someone is here" for Occupied / stopping a sweep:
+        # "bodies" = person detector boxes (green); "faces" = detected faces only.
+        "source": "bodies",
     },
     "view_check": {
         "auto_enabled": False,       # enable only after validating it on the installation
@@ -144,7 +154,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_votes": 3,
         "night_validated": False,
         "every_n_frames": 3,
-        "face_every_n_frames": 2,    # whole-frame face boxes on the live view
+        "face_every_n_frames": 1,    # whole-frame face boxes on the live view
+        "face_detect_width": 640,    # smaller = faster, larger = finds faces further away
     },
     "clock": {
         "min_valid_year": 2025,
@@ -167,6 +178,49 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "lost_s": 2.0,               # unseen this long -> Lost-person hold, then sweep
         "use_body_fallback": True,   # aim at the labelled body's head area when the face is hidden
         "limit_margin_deg": 0.5,     # stay this far inside the travel limits
+        "limit_pan_deg": None,       # follow may turn at most this far either side of center (pan)
+        "limit_tilt_deg": None,      # ...and this far either side of center (tilt). None = travel limits only
+    },
+    "sweep": {
+        # With no saved sweep route, the sweep scans a window around center on a grid of
+        # views: center +/- scan_pan_deg / scan_tilt_deg. An axis left at None uses the
+        # follow limit for that axis instead; an axis with neither stays at center.
+        "scan_when_no_route": True,
+        "scan_pan_deg": None,
+        "scan_tilt_deg": None,
+        # "diagonal": pan and tilt move together on every step; "grid": row by row
+        "scan_pattern": "diagonal",
+        "scan_dwell_s": 1.5,         # look this long at each view (after settling)
+        "scan_overlap": 0.25,        # neighbouring views overlap by this fraction of the FOV
+        "scan_speed_deg_s": 60.0,    # move speed between scan views
+    },
+    "smooth": {
+        # Continuous motion (smooth.py). False = the old move-stop-look behaviour.
+        "enabled": True,
+        "segment_s": 0.04,                   # length of one streamed segment
+        "lead_s": 0.12,                      # travel kept queued on the board
+        "steps_per_deg": [53.333, 26.667],   # pan, tilt (M92)
+        "firmware_accel_deg_s2": 1500.0,     # M204 above
+        "max_speed_deg_s": [120.0, 80.0],    # pan, tilt
+        "accel_deg_s2": [500.0, 400.0],      # lower these if a motor clunks or skips
+        "camera_latency_s": 0.06,            # exposure -> frame arrives; see tuning notes
+        "follow_gain": 5.0,                  # higher = snappier, too high = wobble
+        "deadband_deg": 0.4,
+        "still_speed_deg_s": 1.5,            # slower target motion is treated as standing still
+        "filter_s": 0.07,                    # higher = smoother, lower = quicker
+        "predict_s": 0.3,                    # trust the measured speed this far ahead
+        "coast_s": 0.2,                      # then fade to a stop this gently if unseen
+        "jump_deg": 8.0,                     # larger jump between frames = new position
+        "resync_s": 3.0,                     # at a turnaround, re-check timing after this long
+        "reacquire_s": 0.6,
+        "max_target_speed_deg_s": 120.0,
+        "lock_gate_deg": 6.0,                # face this close to the prediction = same person
+        "lock_s": 1.0,                       # ... for this long without a recognition match
+        "sweep_speed_deg_s": 25.0,
+        "sweep_accel_deg_s2": 60.0,
+        "sweep_passes_per_tilt": 3.0,        # pans per full tilt traverse
+        "sweep_pan_deg": None,               # [min, max]; None = span of the saved route
+        "sweep_tilt_deg": None,
     },
     "coverage": {
         "checkpoint_s": 10.0,
@@ -254,9 +308,17 @@ def axis_limits(cfg: dict, axis: str) -> tuple[float | None, float | None]:
     return a.get("min_deg"), a.get("max_deg")
 
 
+def manual_reference(cfg: dict) -> bool:
+    """True when there are no Hall sensors and the operator sets the reference by hand."""
+    return str(cfg.get("reference_mode", "hall")).lower() == "manual"
+
+
 def motion_config_problems(cfg: dict) -> list[str]:
     """Return a list of reasons motion must stay disabled (empty = ready)."""
     problems = []
+    manual = manual_reference(cfg)
+    if str(cfg.get("reference_mode", "hall")).lower() not in ("hall", "manual"):
+        problems.append('reference_mode must be "hall" or "manual"')
     if not cfg["controller"].get("port"):
         problems.append("controller port not set")
     for axis in AXES:
@@ -266,6 +328,8 @@ def motion_config_problems(cfg: dict) -> list[str]:
             problems.append(f"{axis}: travel limits not commissioned")
         elif not (float(lo) < float(hi)):
             problems.append(f"{axis}: min_deg must be below max_deg")
+        if manual:
+            continue                     # no homing in manual reference mode
         h = a["homing"]
         if h.get("search_dir") not in (1, -1):
             problems.append(f"{axis}: homing search_dir must be +1 or -1")

@@ -67,7 +67,9 @@ the head must be at power-on for the homing search to be safe.
 
 In Manual, save named views (**Views & sweep**), add them to the route at one
 tilt, set dwell times and **Save route**. Keep every stop inside the measured
-envelope.
+envelope. The continuous sweep covers the span of the route's stops; dwell
+times only apply when `smooth.enabled` is `false`. Without a route it uses the
+**Sweep window** around center set in the app.
 
 ## 7. Face follow
 
@@ -87,12 +89,16 @@ while monitoring runs. It needs the YuNet and SFace models (`models/`).
    turn toward you; if it turns away, set `follow.pan_dir` to `-1`. Repeat
    above centre for `follow.tilt_dir`. Re-check both after changing the
    camera's rotation or mirror setting.
-4. **Tuning.** If the head overshoots and hunts, lower `follow.gain`
-   (e.g. 0.5) or raise `follow.deadband_deg`. If it lags, raise
-   `follow.speed_deg_s` (stay within what the steppers do without missing
-   steps) or lower `follow.settle_s` once frames taken right after a move are
-   sharp. `follow.lost_s` is how long the face may be out of view before the
-   normal lost-person hold and sweep take over.
+4. **Tuning** (`smooth` section of `config.json`, app closed). Start with
+   slow walking and clear cables; following can reach `max_speed_deg_s`.
+   - Overshoots or wobbles after quick moves: `camera_latency_s` is off. Try
+     0.04, then 0.09.
+   - A motor clunks or skips: lower `accel_deg_s2`.
+   - Lags behind: raise `follow_gain` slightly (5 to 6).
+   - Jittery on a still face: raise `filter_s` or `deadband_deg`.
+
+   `follow.lost_s` is how long the face may be out of view before the normal
+   lost-person hold and sweep take over.
 5. While following, doorway counting is paused (the camera is not at the
    doorway view). Every acquire/lose is written to the history with a
    timestamp (subsystem `follow`).
@@ -131,5 +137,6 @@ on unattended logging.
 | Doorway dead band (fraction of height) | |
 | Automatic view check validated? (date, evidence) | |
 | Night recognition validated? | |
-| Follow: hfov_deg, pan_dir, tilt_dir, gain, deadband, speed | |
+| Follow: hfov_deg, pan_dir, tilt_dir | |
+| Smooth: camera_latency_s, follow_gain, accel_deg_s2, max_speed_deg_s | |
 | Replay results (clips, expected vs actual) | |

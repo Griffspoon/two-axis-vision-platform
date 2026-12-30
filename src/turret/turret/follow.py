@@ -96,6 +96,7 @@ class FaceFollower:
 
     def reset(self) -> None:
         self.last_fix: TargetFix | None = None
+        self.matched_mono: float | None = None    # last real recognition match
         self.last_seen_mono: float | None = None
         self.used_mono: float | None = None       # frame time of the last fix acted on
         self.last_error: tuple[float, float] | None = None
@@ -138,6 +139,42 @@ class FaceFollower:
         if self.used_mono is not None and f.frame_mono <= self.used_mono:
             return None
         return f
+
+    def observe_moving(self, res, pose, predicted, smooth: dict) -> tuple | None:
+        """Sighting on a frame taken at head angles ``pose`` (moving is fine).
+
+        ``predicted`` is where the target should be in the room now, or None.
+        Returns the target's (pan, tilt) in room angles. A face that is
+        momentarily not recognised (turned, blurred) still counts when it is
+        the only one close to the prediction shortly after a real match."""
+        if self.label is None or pose is None:
+            return None
+        t = res.frame.mono
+        fix = find_target(res, self.label, bool(self.cfg.get("use_body_fallback", True)))
+        if fix is not None and fix.source == "face":
+            self.matched_mono = t
+        elif predicted is not None and self.matched_mono is not None and res.face_rows is not None \
+                and t - self.matched_mono <= float(smooth["lock_s"]):
+            h, w = res.frame.image.shape[:2]
+            near = []
+            for f in res.faces:
+                x, y, fw, fh = f.box
+                cand = TargetFix(x + fw / 2.0, y + fh / 2.0, w, h, t, "face", f.box, f.match)
+                rp, rt = self.room_angles(cand, pose)
+                if math.hypot(rp - predicted[0], rt - predicted[1]) <= float(smooth["lock_gate_deg"]):
+                    near.append((f.label, cand))
+            if len(near) == 1 and near[0][0] is None:
+                fix = near[0][1]
+        if fix is None:
+            return None
+        self.last_fix, self.last_seen_mono = fix, t
+        self.last_error = self.error_deg(fix)
+        self.centered = max(map(abs, self.last_error)) <= float(self.cfg["deadband_deg"])
+        return self.room_angles(fix, pose)
+
+    def room_angles(self, fix: TargetFix, pose) -> tuple[float, float]:
+        ex, ey = self.error_deg(fix)
+        return (pose[0] + int(self.cfg["pan_dir"]) * ex, pose[1] + int(self.cfg["tilt_dir"]) * ey)
 
     # ------------------------------------------------------------- moving
     def correction(self, fix: TargetFix, pose: tuple[float, float],

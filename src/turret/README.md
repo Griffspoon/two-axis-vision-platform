@@ -5,7 +5,8 @@ The camera sits on a pan/tilt bed driven by two NEMA 17 steppers. The app
 shows the Arducam image, references the two axes on their A3144 Hall
 switches, **keeps one chosen person's face at the centre of the frame**, holds
 or sweeps the room when that person is out of view, and logs one timestamped
-row for every ENTER or EXIT through the calibrated doorway. A separate bench
+row for every ENTER or EXIT through the calibrated doorway (when the body
+detector is on). A separate bench
 tool, `motor_console.py`, gives direct manual control of the motors for
 commissioning.
 
@@ -16,18 +17,53 @@ commissioning.
    **Follow**, then **Start monitoring**.
 
 While monitoring, as soon as their face is recognised the room observation
-switches to **Following target**: on each settled frame the face's offset
-from the crosshair is converted to degrees (pinhole model, `follow.hfov_deg`)
-and the head makes one bounded correction (`gain` × offset, at most
-`max_step_deg`, inside the travel limits), waits for it to finish and settle,
-then looks again. Inside `deadband_deg` it stays still. If the face turns
-away, the head area of that person's labelled body track is used instead.
-After `follow.lost_s` without a sighting the normal lost-person hold (timed
-from the last sighting) and sweep take over, and following resumes the moment
-the face is recognised again. Acquire/lose times go to the history (subsystem
-`follow`); doorway counting pauses while following. **Stop following** turns
-it off. Commissioning (field of view, directions, tuning):
-`docs/COMMISSIONING.md` section 7.
+switches to **Following target** and the head moves with them continuously:
+
+- Every frame counts, including frames taken while the head is moving. The
+  app remembers where the head was at each instant, so the face's offset from
+  the crosshair (pinhole model, `follow.hfov_deg`) becomes a direction in the
+  room.
+- Those directions are filtered into a position and a speed, and the head
+  matches that speed while it closes the remaining offset.
+- Motion is sent as short overlapping `G1` segments with acceleration limits,
+  so Marlin blends them into one move (`turret/smooth.py`).
+- A face that is briefly not recognised (turned or blurred) still counts for
+  up to `smooth.lock_s` when it is the only face close to where it should be.
+
+Follow stays inside the travel limits and, when set, inside center ±
+`follow.limit_pan_deg` / `follow.limit_tilt_deg`. After `follow.lost_s`
+without a sighting the normal lost-person hold (timed from the last sighting)
+and sweep take over, and following resumes the moment the face is recognised
+again. Acquire/lose times go to the history (subsystem `follow`); doorway
+counting pauses while following. **Stop following** turns it off.
+Commissioning (field of view, directions, tuning): `docs/COMMISSIONING.md`
+section 7.
+
+Setting `smooth.enabled` to `false` brings back the older behaviour: one
+bounded move, stop, settle, look again.
+
+## Sweep
+
+With nobody in view the head pans back and forth without stopping
+(`smooth.sweep_speed_deg_s`) while tilt drifts slowly across its own window.
+The window is the span of the saved route, or center ± the **Sweep window**
+set in the app when there is no route. When the target's face appears the head
+goes straight from the sweep into following. Any other face stops the sweep
+and the head holds there.
+
+## Body detector and doorway counting
+
+The body detector is **off by default** (`detector.enabled`), because it is
+the slowest step per frame and following only needs faces. While it is off,
+detected faces are what counts as someone being present. **Doorway ENTER/EXIT
+counting needs body tracks, so set `detector.enabled` to `true` to log
+crossings.**
+
+## Without Hall sensors
+
+`reference_mode: "manual"` skips homing: the position at connect becomes 0, 0,
+and **Set current view as center** re-zeroes both axes there. The center has
+to be set again after every connect.
 
 ## What is in this folder
 
@@ -55,6 +91,14 @@ Python 3.11 or newer (developed on Python 3.14 on Windows).
 
 ```
 cd src\turret
+"Setup Python.bat"              # makes a virtual environment for this computer
+"Start Turret demo.bat"         # webcam and simulated controller
+"Start Turret.bat"              # the real thing
+```
+
+or by hand:
+
+```
 py -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
@@ -78,9 +122,9 @@ The Pi user must be in the `dialout` group to open the SKR's serial port
 names under `/dev/serial/by-id/` and `/dev/v4l/by-id/` in `config.json` so a
 replugged device keeps its identity.
 
-Nothing is downloaded automatically. The person detector that ships enabled is
-OpenCV's built-in HOG detector, so the app runs with no model files. The
-YuNet/SFace face models and a stronger ONNX person detector are optional; see
+No models are downloaded automatically. Following and the face-based sweep
+need the YuNet/SFace face models. The body detector, when switched on, is
+OpenCV's built-in HOG unless you configure a stronger ONNX one; see
 `models/README.md`.
 
 ## First run
@@ -116,10 +160,9 @@ every direction input is released.
 - Click the manual panel, then use the arrow keys or the on-screen buttons.
   Left/right pan, up/down tilt.
 - **Step**: one press = one 1° or 5° step. Keyboard auto-repeat is ignored.
-- **Hold to move**: moves at the selected speed while held. Each move is a
-  short bounded segment (speed × 0.2 s); the next is sent only after a
-  renewed held-input update, so release, pointer cancel, focus loss or a
-  frozen UI stops the head within one segment.
+- **Hold to move**: one continuous move at the selected speed while held.
+  Release, pointer cancel, focus loss or a frozen UI (no held-input update for
+  0.3 s) brakes the head smoothly.
 - **Stop / Esc** stops and stays in Manual. At a travel limit the button
   toward the limit is disabled; the way back stays enabled.
 - **Go to center**, **Set current view as center**, **Home**, and
@@ -148,9 +191,10 @@ default 45°), so watch the cable.
 - **One command owner.** Every motion request carries a token from
   `MotionController.acquire()`. A mode change takes a new token, so late UI or
   timer callbacks from the old owner are ignored.
-- **Bounded motion.** Center, preset, sweep and follow moves are cut into ≤10°
-  segments, each followed by `M400`; jog segments are speed × 0.2 s. Only one
-  segment is ever in flight, which bounds residual travel if USB drops.
+- **Bounded motion.** Moves are streamed as short segments with only about
+  0.12 s of travel queued on the board (`smooth.lead_s`; briefly up to 0.3 s
+  when starting from rest). If the host stops sending, on a Stop or a USB
+  drop, Marlin brakes at the end of that queue, which bounds residual travel.
   Positions are always shown as estimates: `M400` cannot detect missed steps.
 - **Referencing.** Host-side with `M119`: clear an already-active input
   within the release allowance, back off, search in the configured direction
@@ -181,6 +225,7 @@ The tests cover the doorway rule, observation timers (including the 10 s /
 3 min, 90 s / 1 min and coincident-deadline cases), the tracker, storage
 retry/duplicate/restart/export, the coverage report (the 60-minute example),
 presets and route rules, repeatability statistics, homing/stop/limits/faults
-against the simulator, and an end-to-end run of the application core with a
-synthetic camera. They do not replace the hardware acceptance tests in
+against the simulator, continuous tracking and sweep, and end-to-end runs of
+the application core with a synthetic camera. The simulator models Marlin's
+acceleration and look-ahead. They do not replace the hardware acceptance tests in
 section 9 of the specification, which need the real camera, board and room.

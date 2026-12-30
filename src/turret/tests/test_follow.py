@@ -73,13 +73,13 @@ class _Res:
 
 
 def test_find_target_face_then_body_fallback():
-    face = FaceInfo((100, 50, 40, 40), 0.9, "Alex", 0.6)
+    face = FaceInfo((100, 50, 40, 40), 0.9, "Griffin", 0.6)
     other = FaceInfo((400, 50, 40, 40), 0.9, None, 0.1)
-    fx = find_target(_Res([other, face]), "Alex")
+    fx = find_target(_Res([other, face]), "Griffin")
     assert (fx.x, fx.y, fx.source) == (120, 70, "face")
-    assert find_target(_Res([face], fresh=False), "Alex", use_body_fallback=False) is None
-    body = TrackInfo(3, (300, 100, 380, 400), (340, 400), 0.9, "Alex")
-    fx = find_target(_Res([], [body], fresh=False), "Alex")
+    assert find_target(_Res([face], fresh=False), "Griffin", use_body_fallback=False) is None
+    body = TrackInfo(3, (300, 100, 380, 400), (340, 400), 0.9, "Griffin")
+    fx = find_target(_Res([], [body], fresh=False), "Griffin")
     assert fx.source == "body" and fx.x == 340 and fx.y == pytest.approx(136)
 
 
@@ -131,7 +131,7 @@ def core(tmp_path, monkeypatch):
 
 
 def install_virtual_face(core, world):
-    """Replace the vision step: a face labelled 'Alex' sits at room angles
+    """Replace the vision step: a face labelled 'Griffin' sits at room angles
     world['pan'], world['tilt'] (None = nobody); its pixel position follows the
     simulator's true physical head angle through the same pinhole model."""
     from turret.simulator import SimMarlin
@@ -155,7 +155,7 @@ def install_virtual_face(core, world):
             return res
         px = w / 2 + fx * math.tan(math.radians(dp))
         py = h / 2 - fy * math.tan(math.radians(dt))
-        res.faces = [FaceInfo((px - 20, py - 20, 40, 40), 0.95, "Alex", 0.7)]
+        res.faces = [FaceInfo((px - 20, py - 20, 40, 40), 0.95, "Griffin", 0.7)]
         return res
 
     core.pipeline.process = process
@@ -165,10 +165,10 @@ def test_closed_loop_keeps_face_centred(core, monkeypatch):
     assert wait_for(lambda: core.mode == appmod.STANDBY and core.motion.stationary_pose()
                     is not None, timeout=30), core.snapshot()["notices"]
     monkeypatch.setattr(type(core.faces), "can_recognize", property(lambda self: True))
-    monkeypatch.setattr(core.storage, "template_counts", lambda: {"Alex": 5})
+    monkeypatch.setattr(core.storage, "template_counts", lambda: {"Griffin": 5})
     world = {"pan": 18.0, "tilt": 9.0}
     install_virtual_face(core, world)
-    core.set_follow_target("Alex")
+    core.set_follow_target("Griffin")
     core.start_monitoring()
 
     from turret.simulator import SimMarlin
@@ -177,8 +177,7 @@ def test_closed_loop_keeps_face_centred(core, monkeypatch):
         # the face is placed by the head's true physical angle, which differs from the
         # logical (Hall-edge referenced) angle by the trigger-zone offset
         phys = SimMarlin.last_instance.phys
-        return (core.motion.stationary_pose() is not None
-                and abs(phys["X"] - p) <= tol and abs(phys["Y"] - t) <= tol)
+        return (abs(phys["X"] - p) <= tol and abs(phys["Y"] - t) <= tol)
 
     assert wait_for(lambda: core.obs.state == FOLLOWING, timeout=10), core.obs.state
     assert wait_for(lambda: near(18, 9), timeout=15), SimMarlin.last_instance.phys
@@ -188,7 +187,7 @@ def test_closed_loop_keeps_face_centred(core, monkeypatch):
     world["pan"], world["tilt"] = -10.0, 2.0
     assert wait_for(lambda: near(-10, 2), timeout=20), SimMarlin.last_instance.phys
     snap = core.snapshot()["follow"]
-    assert snap["label"] == "Alex" and snap["active"]
+    assert snap["label"] == "Griffin" and snap["active"]
 
     # they leave the view: lost-person hold, then (no route) back to Idle watch
     world["pan"] = None

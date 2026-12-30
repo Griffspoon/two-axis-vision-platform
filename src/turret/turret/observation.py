@@ -11,6 +11,7 @@ actions they return.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 IDLE = "Idle watch"
@@ -210,3 +211,46 @@ class SweepPlanner:
             nxt = self.index + self.direction
         self.index = nxt
         return self.stops[self.index]
+
+
+def scan_stops(window: dict, hfov_deg: float, vfov_deg: float, dwell_s: float,
+               overlap: float = 0.25, speed_deg_s: float | None = None,
+               pattern: str = "grid") -> list[dict]:
+    """Viewpoints that cover a pan/tilt window with the camera's field of view.
+
+    ``window`` is {"pan": (lo, hi), "tilt": (lo, hi)} in degrees. Neighbouring views
+    overlap by ``overlap`` of the field of view.
+
+    pattern "grid": serpentine rows (left->right on one row, right->left on the next);
+    tilt only changes between rows.
+    pattern "diagonal": every step moves pan AND tilt together. Each left/right pass
+    steps across the pan positions while the tilt changes at every stop; successive
+    passes shift the tilt order so that, over one cycle, every pan/tilt combination is
+    visited once (a Latin-square ordering).
+    """
+    overlap = min(max(float(overlap), 0.0), 0.9)
+
+    def positions(lo: float, hi: float, fov: float) -> list[float]:
+        span = hi - lo
+        step = max(fov * (1.0 - overlap), 1.0)
+        if span <= 1e-6:
+            return [round((lo + hi) / 2.0, 3)]
+        n = int(math.ceil(span / step)) + 1
+        return [round(lo + span * i / (n - 1), 3) for i in range(n)]
+
+    pans = positions(*window["pan"], hfov_deg)
+    tilts = sorted(positions(*window["tilt"], vfov_deg), reverse=True)   # top row first
+    order = []
+    if pattern == "diagonal" and len(tilts) > 1 and len(pans) > 1:
+        m = len(tilts)
+        for k in range(m):                                   # one pass per tilt position
+            idx = range(len(pans)) if k % 2 == 0 else reversed(range(len(pans)))
+            for i in idx:
+                order.append((pans[i], tilts[(i + k) % m]))
+    else:
+        for r, t in enumerate(tilts):
+            row = pans if r % 2 == 0 else list(reversed(pans))
+            order.extend((p, t) for p in row)
+    return [{"preset_id": None, "name": f"scan pan {p:+.0f} tilt {t:+.0f}",
+             "pan": p, "tilt": t, "dwell_s": float(dwell_s),
+             "needs_revalidation": False, "speed": speed_deg_s} for p, t in order]

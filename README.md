@@ -23,7 +23,7 @@ The CAD went about as I expected. The real challenge was integration. My earlier
 
 The result is a complete mechatronic system in a desk-sized package: printed herringbone and bevel gear drives, host-side homing on Hall switches, a bounded-motion safety layer that limits how far the head can travel if the USB link drops, vision-guided face follow and a timestamped event log. It is documented the way a released part would be, with a parts register, BOM, design calculations, a design-decision record and a revision history. The parts were printed on a dual-nozzle Bambu Lab X2D, with a PETG support interface under the PLA parts, so overhangs and bores come off the supports clean.
 
-**How it works.** The head pans and tilts on printed gear drives: a fixed 90-tooth internal herringbone ring with a 15-tooth pinion on pan (6:1), and a 45/15 straight bevel pair on tilt (3:1). A BIGTREETECH SKR Mini E3 V3 running Marlin drives both motors. A Python/OpenCV application on the PC (later a Raspberry Pi 5) reads an Arducam B0205 day/night USB camera, detects and recognises faces (YuNet + SFace), and commands small, bounded moves to keep the selected person's face on the crosshair. A3144 Hall switches give each axis a reference position.
+**How it works.** The head pans and tilts on printed gear drives: a fixed 90-tooth internal herringbone ring with a 15-tooth pinion on pan (6:1), and a 45/15 straight bevel pair on tilt (3:1). A BIGTREETECH SKR Mini E3 V3 running Marlin drives both motors. A Python/OpenCV application on the PC (later a Raspberry Pi 5) reads an Arducam B0205 day/night USB camera, detects and recognises faces (YuNet + SFace), and streams short, bounded moves so the head turns with the selected person and keeps their face on the crosshair. A3144 Hall switches give each axis a reference position.
 
 Design constraints: all structural parts printable on a X2D printer, NEMA steppers, continuous 360° rotation on both axes as the end goal, and off-the-shelf electronics, heat set inserts. 
 
@@ -35,7 +35,7 @@ The build runs in two stages:
 
 - **Torque margin (calculated):** about 5.9× on pan and 3.3× on tilt, against a ≥2× target. See [`analysis/`](analysis/).
 - **Resolution:** 53.333 microsteps per degree on pan and 26.667 on tilt (1.8° motors, 16 microsteps, 6:1 and 3:1).
-- **Face follow:** working with the real camera on the bench (videos below).
+- **Face follow:** working with the real camera on the bench (videos below, which show the first move-stop-look version). Continuous tracking has since replaced it. In simulation, following a person walking back and forth, the average error fell from about 12° to 2.2° and the head no longer stops while they walk. It has not been measured on the hardware yet.
 - **Manufacturing:** every structural part and all four gears printed in PLA on a Bambu Lab X2D, with dual-material PETG support interfaces for clean down-facing surfaces. Seven print iterations in six days to reach Rev A ([CHANGELOG.md](CHANGELOG.md)).
 - **Power draw:** 0.18 A at 24 V (4.4 W) from the bench supply while following a face, against a calculated Stage 1 average of about 0.4 A. Hardware acceptance tests in the [software specification](docs/stage-1_software-specification.md) (section 9) are still to be run.
 
@@ -59,8 +59,8 @@ The build runs in two stages:
 | Pan range | 360° continuous | About ±1 turn (Stage 1, no slip rings) |
 | Tilt range | 360° continuous | About ±1 turn (Stage 1, no slip rings) |
 | Torque margin | ≥ 2× | 5.9× pan, 3.3× tilt (calculated) |
-| Face follow | Keep one chosen face centred | Working on the bench |
-| Entry/exit log | One timestamped row per crossing | Implemented; acceptance tests pending |
+| Face follow | Keep one chosen face centred | Working on the bench; continuous version verified in simulation |
+| Entry/exit log | One timestamped row per crossing | Implemented (needs the body detector switched on); acceptance tests pending |
 | Stage 1 parts cost | — | $164 in purchased parts, before fasteners, magnets and filament (see [`bom/`](bom/)) |
 
 ## Design
@@ -89,10 +89,11 @@ The gears are generated parametrically: see [`cad/generators/`](cad/generators/)
 
 The application in [`src/turret/`](src/turret/) owns the camera, vision, motion and event database:
 
-- **Face follow:** a recognised face's offset from the crosshair becomes one bounded pan/tilt correction. The app waits for the move to finish and settle, then looks again.
-- **Bounded motion:** every move is split into segments of 10° or less, with only one segment in flight at a time, so a dropped USB link can't send the head far.
-- **Doorway logging:** one SQLite row per ENTER or EXIT, written in a single transaction and exportable to CSV.
-- **Tests:** a simulator and automated tests (`python -m pytest tests`) cover motion, homing, doorway counting, storage and face follow.
+- **Face follow:** the app estimates where the chosen person's face is in the room and how fast it is moving, using frames taken while the head moves, and turns with them continuously.
+- **Continuous sweep:** with nobody in view the head pans across the room without stopping, and goes straight into following when it recognises the target.
+- **Bounded motion:** moves are streamed as short segments with only a fraction of a second of travel queued on the controller, so a dropped USB link can't send the head far.
+- **Doorway logging:** one SQLite row per ENTER or EXIT, written in a single transaction and exportable to CSV. Needs the body detector, which is off by default to keep tracking fast.
+- **Tests:** a simulator and automated tests (`python -m pytest tests`) cover motion, homing, doorway counting, storage, face follow and the continuous sweep.
 
 Firmware settings and commissioning are in [`src/turret/docs/`](src/turret/docs/).
 
@@ -106,7 +107,7 @@ Firmware settings and commissioning are in [`src/turret/docs/`](src/turret/docs/
 
 ## What I'd Do Differently
 
-- **Use brushless DC motors for tracking.** I started this project to learn steppers, but the tracking reacts slowly. Each correction is a full cycle: the vision code finds the face, sends G-code to the controller, waits for the steppers to finish the move and settle, then looks again. I now think brushless DC motors would give faster, more reliable tracking.
+- **Use brushless DC motors for tracking.** I started this project to learn steppers, but the first version of the tracking reacted slowly. Each correction was a full cycle: the vision code found the face, sent G-code to the controller, waited for the steppers to finish the move and settle, then looked again. Continuous tracking in software removes that wait, but I still think brushless DC motors would give faster, more reliable tracking.
 - **Keep every feature in the part files.** The fastener holes were cut in the assembly, so exports from the part files came out without them and the exports had to be redone from the assembly.
 
 

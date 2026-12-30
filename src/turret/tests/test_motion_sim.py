@@ -97,7 +97,8 @@ def test_hold_jog_stops_without_heartbeat():
     start = m.pos["pan"]
     m.hold_press(tok, "pan", 1, 15)
     time.sleep(1.0)                    # no heartbeats -> at most one segment
-    assert m.pos["pan"] - start <= 15 * 0.2 + 1e-6
+    # heartbeat timeout + queued lead + braking
+    assert m.pos["pan"] - start <= 15 * (0.3 + 0.12 + 0.1)
     m.shutdown()
 
 

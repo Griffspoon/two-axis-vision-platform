@@ -28,20 +28,21 @@ import numpy as np
 
 from . import __version__
 from .camera import CameraWorker, camera_identity
-from .config import (AXES, ConfigError, Settings, load_config, motion_config_problems,
-                     save_config)
+from .config import (AXES, ConfigError, Settings, load_config, manual_reference,
+                     motion_config_problems, save_config)
 from .coverage import compute_coverage, export_coverage_csv
 from .detector import DetectorError, HogDetector, NullDetector, build_detector, load_manifest
 from .doorway import (CalibrationError, DoorwayCalibration, DoorwayCounter, DoorwayGeometry,
                       validate_points)
 from .faces import FaceEngine, head_crop
-from .follow import FaceFollower
+from .follow import FaceFollower, vfov_from_hfov
 from .motion import MotionController
 from .observation import (FAULT, FOLLOWING, IDLE, LOST_HOLD, OCCUPIED, PAUSED, SWEEP,
-                          ObservationMachine, PresenceFilter, SweepPlanner)
+                          ObservationMachine, PresenceFilter, SweepPlanner, scan_stops)
 from .pipeline import VisionPipeline
 from .repeatability import Sample, export_csv as export_rep_csv, locate_marker, make_reference, \
     summarize
+from .smooth import SweepProfile, TargetEstimator, follow_velocity
 from .storage import Storage, StorageError
 from .timebase import TimeBase, iso_from_ts, ntp_synchronized
 
@@ -86,8 +87,9 @@ class AppCore:
 
         # vision
         self.manifest = load_manifest(self.app_dir, c["detector"]["manifest"])
+        self.body_on = bool(c["detector"].get("enabled", True))
         try:
-            self.detector = build_detector(self.manifest, int(c["detector"]["detect_width"]))
+            self.detector = NullDetector() if not self.body_on else build_detector(self.manifest, int(c["detector"]["detect_width"]))
         except DetectorError as e:
             self._hist("vision", "detector problem", str(e))
             try:
@@ -110,6 +112,12 @@ class AppCore:
 
         # face follow
         self.follower = FaceFollower(c["follow"])
+        self.estimator = TargetEstimator(c["smooth"])
+        self.stream_mode: str | None = None       # None | "follow" | "sweep"
+        self.stream_running = False
+        self.sweep_profile: SweepProfile | None = None
+        self.stream_limits: dict | None = None     # follow window (center ± follow limits)
+        self._sweep_stops: list = []
         self.follow_moving = False
         self.follow_issue_mono: float | None = None
         self._follow_last_refusal = ""
@@ -173,7 +181,8 @@ class AppCore:
 
         # startup
         self.startup_mono = time.monotonic()
-        self.auto_home_pending = self._commissioned() and bool(c["controller"].get("port"))
+        self.auto_home_pending = (self._commissioned() and bool(c["controller"].get("port"))
+                                  and not manual_reference(c))
         self.ntp = ntp_synchronized()
         self._running = True
         self.camera.start()
@@ -197,6 +206,8 @@ class AppCore:
         self.notices.appendleft((time.time(), text))
 
     def _commissioned(self) -> bool:
+        if manual_reference(self.cfg):
+            return not motion_config_problems(self.cfg) and self.settings.center() is not None
         return bool(self.cfg.get("homing_commissioned")) and not motion_config_problems(self.cfg) \
             and self.settings.center() is not None
 
@@ -266,7 +277,8 @@ class AppCore:
             try:
                 following = self.follower.label is not None
                 find_faces = (self.settings.data["overlays"].get("faces", True)
-                              or self.enroll is not None or following)
+                              or self.enroll is not None or following
+                              or self._presence_from_faces())
                 res = self.pipeline.process(f, self.selected_track,
                                             self.recognition_enabled or following, find_faces)
             except Exception as e:
@@ -312,6 +324,18 @@ class AppCore:
         if kind == "connected":
             ok, msg = payload
             self._notice(("Controller: " if ok else "Controller not connected: ") + msg)
+            if ok and manual_reference(self.cfg):
+                # Without Hall sensors the reference restarts at the current position on every
+                # connect, so a center saved earlier no longer points at the same view.
+                if self.settings.center() is not None:
+                    self.settings.data["center"] = {"pan": None, "tilt": None}
+                    self.settings.save()
+                    self._hist("settings", "center cleared",
+                               "Manual reference restarted at connect; set the center again")
+                if self.mode in (STANDBY, RECOVERY):
+                    self.mode = SETUP
+                self._notice("Manual reference: the current position is pan 0, tilt 0. Take "
+                             "manual control, aim the camera and press Set current view as center.")
             return
         if kind == "fault":
             self._on_motion_fault(payload)
@@ -334,9 +358,26 @@ class AppCore:
             self.mode = RECOVERY
             self.monitoring = False
         self._notice(f"Controller fault: {reason}. Position unknown; motion disabled until "
-                     f"you reconnect and home.")
+                     + ("you reconnect and set the center again." if manual_reference(self.cfg)
+                        else "you reconnect and home."))
 
     def _on_job_done(self, kind: str, ok: bool, msg: str) -> None:
+        if kind == "reference":
+            if ok:
+                try:
+                    self.settings.set_center(0.0, 0.0)
+                except ConfigError as e:
+                    self._notice(f"Reference set, but the center could not be saved: {e}")
+                    return
+                self._hist("settings", "center saved", "Center set here (manual reference: pan 0, "
+                                                       "tilt 0)")
+                self.estimator.reset()
+                if self.mode in (SETUP, RECOVERY, HOMING):
+                    self.mode = STANDBY if self._commissioned() else SETUP
+                self._notice("Center set at the current view (pan 0, tilt 0).")
+            else:
+                self._notice(f"Center not set: {msg}")
+            return
         if kind == "homing":
             if self.rep is not None and self.rep.get("phase") == "homing":
                 self._rep_after_home(ok, msg)
@@ -364,6 +405,11 @@ class AppCore:
                     self.obs.fault(f"sweep move failed: {msg}")
                     self.mode = RECOVERY
             return
+        if kind == "smooth":
+            self.stream_running = False
+            if not ok and msg != "stopped":
+                self._hist("motion", "stream failed", msg)
+            return
         if kind == "follow":
             self.follow_moving = False
             if not ok and msg != "stopped":
@@ -384,9 +430,24 @@ class AppCore:
         st = self.motion.settled_mono
         valid_obs = (st is not None and f.mono >= st + self._settle_s()
                      and self.sweep_phase != "moving" and self.pending_move is None)
-        if valid_obs:
-            self.presence.update(f.mono, [t.track_id for t in res.tracks])
-        if self.follower.label is not None and self.mode == MONITORING:
+        smooth = self.motion.smooth
+        if valid_obs or (smooth and self.stream_mode == "sweep"):
+            if self._presence_from_faces():
+                # only frames where the face detector actually ran count (others carry
+                # the previous pass's boxes); each detected face counts as one person
+                if res.face_rows is not None:
+                    self.presence.update(f.mono, list(range(len(res.faces))))
+            else:
+                self.presence.update(f.mono, [t.track_id for t in res.tracks])
+        if smooth and self.follower.label is not None and self.mode == MONITORING:
+            # frames taken while moving count: the head angle at that instant is known
+            shot = f.mono - float(self.cfg["smooth"]["camera_latency_s"])
+            pred = self.estimator.predict(shot)
+            room = self.follower.observe_moving(res, self.motion.pose_at(shot),
+                                                pred[0] if pred else None, self.cfg["smooth"])
+            if room is not None:
+                self.estimator.update(shot, *room, self.motion.pose_history.velocity(shot))
+        elif self.follower.label is not None and self.mode == MONITORING:
             # only frames captured after the head settled from the last move count
             valid_after = None
             if st is not None and not self.follow_moving and self.sweep_phase != "moving" \
@@ -506,7 +567,8 @@ class AppCore:
         if not self.obs.active:
             return
         before = self.obs.state
-        at_settled = (self.sweep_phase != "moving" and self.motion.settled_mono is not None
+        rolling = self.stream_mode == "sweep"
+        at_settled = rolling or (self.sweep_phase != "moving" and self.motion.settled_mono is not None
                       and now >= self.motion.settled_mono + self._settle_s())
         actions = self.obs.tick(now, stale=stale, present=self.presence.present(now),
                                 last_confirmed=self.presence.last_confirmed_mono,
@@ -517,6 +579,7 @@ class AppCore:
             if a.kind == "start_sweep":
                 self._start_sweep(now, a.reason)
             elif a.kind == "hold_here":
+                self.stream_mode = None           # brakes smoothly and holds here
                 stop = self.sweep.current() if self.sweep else None
                 self.sweep, self.sweep_phase = None, None
                 self._hist("observation", "occupied",
@@ -527,7 +590,7 @@ class AppCore:
                 self.sweep, self.sweep_phase = None, None
                 self._follow_halt()
             elif a.kind == "start_follow":
-                if self.sweep_phase == "moving":
+                if self.sweep_phase == "moving" and not self.motion.smooth:
                     self.motion.stop("follow target seen")
                 self.sweep, self.sweep_phase = None, None
                 self._close_counting(f"following {self.follower.label}")
@@ -546,12 +609,94 @@ class AppCore:
         if self.obs.state == SWEEP and self.sweep is not None and self.sweep_phase == "dwelling" \
                 and self.sweep_dwell_until is not None and now >= self.sweep_dwell_until:
             self._sweep_go(self.sweep.advance())
-        if self.obs.state == FOLLOWING:
+        if self.motion.smooth:
+            if self.obs.state == FOLLOWING:
+                self._close_counting(f"following {self.follower.label}")
+                self.stream_limits = self._follow_limits()
+                self.stream_mode = "follow"
+            elif self.obs.state != SWEEP:
+                self.stream_mode = None
+            elif self.stream_mode == "sweep":
+                self._start_rolling_sweep(None)          # picks up an edited sweep window
+            self._ensure_stream()
+        elif self.obs.state == FOLLOWING:
             self._follow_step(now)
+
+    # ---------------------------------------------------- continuous motion
+    def _ensure_stream(self) -> None:
+        """One streaming job serves sweep and follow, so handing over never stops the head."""
+        if self.stream_mode is None:
+            return
+        if self.stream_running:
+            if self.motion.busy():
+                return
+            self.stream_running = False           # dropped by an owner change
+        ok, msg = self.motion.request_stream(self.token, "smooth", self._stream_velocity)
+        if ok:
+            self.stream_running, self._follow_last_refusal = True, ""
+        elif msg != self._follow_last_refusal:
+            self._follow_last_refusal = msg
+            self._hist("motion", "move refused", f"Continuous motion refused: {msg}")
+
+    def _stream_velocity(self, planner):
+        """Called from the motion thread for every segment; must not take the app lock."""
+        sc, mode, prof = self.cfg["smooth"], self.stream_mode, self.sweep_profile
+        if mode == "follow":
+            lim = self.stream_limits
+            if lim is None:                       # no center saved yet
+                return (0.0, 0.0), sc["accel_deg_s2"]
+            m = float(self.cfg["follow"].get("limit_margin_deg", 0.5))
+            window = [(lo + m, hi - m) if hi - lo > 2 * m else ((lo + hi) / 2,) * 2
+                      for lo, hi in (lim[a] for a in AXES)]
+            return follow_velocity(self.estimator, planner, sc, window), sc["accel_deg_s2"]
+        if mode == "sweep" and prof is not None:
+            a = float(sc["sweep_accel_deg_s2"])
+            return prof.velocity(planner), (a, a)
+        return None
+
+    def _start_rolling_sweep(self, stops) -> bool:
+        """Start (stops given) or refresh (None) the continuous sweep.
+
+        Window: saved route span, else the Sweep window around center set in the app."""
+        sc = self.cfg["smooth"]
+        refresh = stops is None
+        if refresh:
+            stops = self._sweep_stops
+        else:
+            self._sweep_stops = stops
+        scan = None
+        if not stops and self.cfg.get("sweep", {}).get("scan_when_no_route", True):
+            scan = self._scan_window()
+        pan = sc.get("sweep_pan_deg") or ([min(s["pan"] for s in stops),
+                                           max(s["pan"] for s in stops)] if stops
+                                          else scan and scan["pan"])
+        tilt = sc.get("sweep_tilt_deg") or ([min(s["tilt"] for s in stops),
+                                             max(s["tilt"] for s in stops)] if stops
+                                            else scan and scan["tilt"])
+        if pan is None or tilt is None or None in self.motion.pos.values():
+            return False
+        m = float(self.cfg["follow"].get("limit_margin_deg", 0.5))
+        win = []
+        for axis, w in (("pan", pan), ("tilt", tilt)):
+            lo, hi = float(self.cfg["axes"][axis]["min_deg"]), float(self.cfg["axes"][axis]["max_deg"])
+            win.append(tuple(min(max(float(v), lo + m), hi - m) for v in w))
+        if refresh and self.sweep_profile is not None and self.sweep_profile.win == tuple(win):
+            return True
+        self.sweep_profile = SweepProfile(win[0], win[1], sc,
+                                          (self.motion.pos["pan"], self.motion.pos["tilt"]))
+        if refresh:
+            return True
+        self.sweep, self.sweep_phase = None, None
+        self._close_counting("sweep")
+        self.presence.reset()
+        self.stream_mode = "sweep"
+        self._ensure_stream()
+        return True
 
     # --------------------------------------------------------------- follow
     def _follow_halt(self) -> None:
         """Forget any follow move in flight (its owner token was replaced or it was stopped)."""
+        self.stream_mode = None
         self.follow_moving = False
         self.follow_issue_mono = None
 
@@ -570,8 +715,13 @@ class AppCore:
         fix = self.follower.fresh_fix(self.motion.settled_mono)
         if fix is None:
             return
-        limits = {a: (float(self.cfg["axes"][a]["min_deg"]), float(self.cfg["axes"][a]["max_deg"]))
-                  for a in AXES}
+        limits = self._follow_limits()
+        if limits is None:
+            msg = "set the center first (follow limits are measured from it)"
+            if msg != self._follow_last_refusal:
+                self._follow_last_refusal = msg
+                self._hist("follow", "move refused", f"Follow move refused: {msg}")
+            return
         tgt = self.follower.correction(fix, pose, limits)
         if tgt is None:
             return
@@ -586,15 +736,150 @@ class AppCore:
             self._follow_last_refusal = msg
             self._hist("follow", "move refused", f"Follow move refused: {msg}")
 
+    def _follow_limits(self) -> dict | None:
+        """Travel limits narrowed to center ± follow.limit_pan_deg / limit_tilt_deg.
+
+        None when a follow limit is set (or the reference is manual) but no center is saved."""
+        f = self.cfg["follow"]
+        lim = {a: (float(self.cfg["axes"][a]["min_deg"]), float(self.cfg["axes"][a]["max_deg"]))
+               for a in AXES}
+        spans = {"pan": f.get("limit_pan_deg"), "tilt": f.get("limit_tilt_deg")}
+        if all(v is None for v in spans.values()) and not manual_reference(self.cfg):
+            return lim
+        c = self.settings.center()
+        if c is None:
+            return None
+        for i, a in enumerate(AXES):
+            if spans[a] is not None:
+                lo, hi = lim[a]
+                lim[a] = (max(lo, c[i] - float(spans[a])), min(hi, c[i] + float(spans[a])))
+        return lim
+
+    @locked
+    def set_follow_limits(self, pan_deg, tilt_deg) -> None:
+        """How far face follow may turn either side of center, per axis (saved to config.json)."""
+        vals = {}
+        for name, v in (("pan", pan_deg), ("tilt", tilt_deg)):
+            try:
+                x = float(str(v).strip())
+            except ValueError:
+                raise UserError(f"Follow limit for {name} must be a number of degrees")
+            if not math.isfinite(x) or x < 0:
+                raise UserError(f"Follow limit for {name} must be 0 or more degrees")
+            vals[name] = x
+        self.cfg["follow"]["limit_pan_deg"] = vals["pan"]
+        self.cfg["follow"]["limit_tilt_deg"] = vals["tilt"]
+        save_config(self.data_dir, self.cfg)
+        self._hist("follow", "limits", f"Follow limited to ±{vals['pan']:g}° pan and "
+                                       f"±{vals['tilt']:g}° tilt around center")
+
+    def _presence_from_faces(self) -> bool:
+        return (not self.body_on                  # no body detector: faces are all there is
+                or str(self.cfg["presence"].get("source", "bodies")).lower() == "faces")
+
+    @locked
+    def set_presence_source(self, faces_only: bool) -> None:
+        """Faces only: body boxes no longer count as someone being here (sweep keeps going)."""
+        src = "faces" if faces_only else "bodies"
+        if src == "faces" and not (self.faces is not None and self.faces.can_detect):
+            raise UserError("The face detector model is not installed (see models/README.md)")
+        self.cfg["presence"]["source"] = src
+        save_config(self.data_dir, self.cfg)
+        self.presence.reset()
+        self._hist("observation", "presence source",
+                   "Only detected faces count as someone present" if faces_only
+                   else "Person-detector boxes count as someone present")
+
+    def _scan_window(self) -> dict | None:
+        """Pan/tilt window the no-route sweep scans: center ± sweep.scan_pan_deg / scan_tilt_deg.
+
+        An axis without a sweep span falls back to that axis's follow limit; an axis with
+        neither stays at the center. None when nothing is set or no center is saved."""
+        sw = self.cfg.get("sweep", {})
+        f = self.cfg["follow"]
+        spans = {}
+        for a in AXES:
+            v = sw.get(f"scan_{a}_deg")
+            spans[a] = v if v is not None else f.get(f"limit_{a}_deg")
+        if all(v is None for v in spans.values()):
+            return None
+        c = self.settings.center()
+        if c is None:
+            return None
+        win = {}
+        for i, a in enumerate(AXES):
+            lo, hi = float(self.cfg["axes"][a]["min_deg"]), float(self.cfg["axes"][a]["max_deg"])
+            span = float(spans[a] or 0.0)
+            win[a] = (max(lo, c[i] - span), min(hi, c[i] + span))
+        return win
+
+    def _scan_stops(self) -> list[dict]:
+        """Grid of views covering the sweep window, or [] when there is no window."""
+        sw = self.cfg.get("sweep", {})
+        f = self.cfg["follow"]
+        if not sw.get("scan_when_no_route", True):
+            return []
+        window = self._scan_window()
+        if window is None:
+            return []
+        hfov = float(f["hfov_deg"])
+        vfov = f.get("vfov_deg")
+        if vfov is None:
+            size = self.camera.size or (int(self.cfg["camera"]["width"]),
+                                        int(self.cfg["camera"]["height"]))
+            vfov = vfov_from_hfov(hfov, size[0], size[1])
+        return scan_stops(window, hfov, float(vfov), float(sw.get("scan_dwell_s", 1.5)),
+                          float(sw.get("scan_overlap", 0.25)),
+                          float(sw.get("scan_speed_deg_s", 60.0)),
+                          str(sw.get("scan_pattern", "diagonal")).lower())
+
+    @locked
+    def set_sweep_window(self, pan_deg, tilt_deg) -> None:
+        """How far the sweep scans either side of center, per axis (saved to config.json)."""
+        vals = {}
+        for name, v in (("pan", pan_deg), ("tilt", tilt_deg)):
+            try:
+                x = float(str(v).strip())
+            except ValueError:
+                raise UserError(f"Sweep {name} must be a number of degrees")
+            if not math.isfinite(x) or x < 0:
+                raise UserError(f"Sweep {name} must be 0 or more degrees")
+            vals[name] = x
+        self.cfg.setdefault("sweep", {})
+        self.cfg["sweep"]["scan_pan_deg"] = vals["pan"]
+        self.cfg["sweep"]["scan_tilt_deg"] = vals["tilt"]
+        save_config(self.data_dir, self.cfg)
+        self._hist("observation", "sweep window", f"Sweep scans ±{vals['pan']:g}° pan and "
+                                                  f"±{vals['tilt']:g}° tilt around center")
+
     def _start_sweep(self, now: float, reason: str) -> None:
         stops = [s for s in self.settings.route_stops() if not s["needs_revalidation"]]
         skipped = len(self.settings.route_stops()) - len(stops)
+        if self.motion.smooth and self._start_rolling_sweep(stops):
+            pan, tilt = self.sweep_profile.win
+            self.sweep_note = (f"Continuous sweep: pan {pan[0]:+.0f}..{pan[1]:+.0f}°, "
+                               f"tilt {tilt[0]:+.0f}..{tilt[1]:+.0f}°")
+            self._hist("observation", "sweep start",
+                       f"Sweep started ({reason}; {self.sweep_note})")
+            return
+        scanning = False
+        if not stops:
+            stops = self._scan_stops()
+            scanning = bool(stops)
         if not stops:
             self.sweep_note = "No usable sweep route; holding the current view"
             self.obs.start(now, False)
             self._hist("observation", "sweep unavailable", self.sweep_note)
             return
-        self.sweep_note = f"{skipped} stop(s) skipped: need revalidation" if skipped else ""
+        if scanning:
+            pans = sorted({s["pan"] for s in stops})
+            tilts = sorted({s["tilt"] for s in stops})
+            self.sweep_note = (f"Scanning around center: {len(pans)} x {len(tilts)} views, "
+                               f"pan {pans[0]:+.0f}..{pans[-1]:+.0f}°, "
+                               f"tilt {tilts[0]:+.0f}..{tilts[-1]:+.0f}°")
+            reason += "; " + self.sweep_note
+        else:
+            self.sweep_note = f"{skipped} stop(s) skipped: need revalidation" if skipped else ""
         self.sweep = SweepPlanner(stops)
         pose = self.motion.stationary_pose()
         first = self.sweep.begin(pose[0] if pose else None)
@@ -606,7 +891,8 @@ class AppCore:
             return
         self._close_counting("sweep")
         self.presence.reset()
-        ok, msg = self.motion.request_goto(self.token, stop["pan"], stop["tilt"], label="sweep")
+        ok, msg = self.motion.request_goto(self.token, stop["pan"], stop["tilt"], label="sweep",
+                                           speed=stop.get("speed"))
         if ok:
             self.sweep_phase = "moving"
         else:
@@ -786,6 +1072,9 @@ class AppCore:
         self.motion.poll_hall_now()
 
     def _start_home(self, auto: bool = False) -> None:
+        if manual_reference(self.cfg):
+            raise UserError("No Hall sensors are set up (reference_mode is \"manual\"). Aim the "
+                            "camera with the manual controls and press Set current view as center.")
         center = self.settings.center()
         self._close_counting("homing")
         owner = "manual" if self.mode == MANUAL else "homing"
@@ -834,6 +1123,20 @@ class AppCore:
 
     @locked
     def set_current_as_center(self) -> None:
+        if manual_reference(self.cfg):
+            if self.mode in (MONITORING, REPEAT):
+                raise UserError("Take manual control first")
+            if self.motion.stationary_pose() is None and self.motion.busy():
+                raise UserError("Wait until the head has stopped")
+            self._close_counting("center changed")
+            if not self.motion.valid(self.token):
+                # a reconnect or fault replaced the command owner; nothing automatic is
+                # running here (checked above), so take a fresh token for this request
+                self.token = self.motion.acquire("manual" if self.mode == MANUAL else "setup")
+            ok, msg = self.motion.request_set_reference(self.token)
+            if not ok:
+                raise UserError(f"Cannot set center: {msg}")
+            return
         pose = self.motion.stationary_pose()
         if pose is None:
             raise UserError("The camera must be referenced and stationary")
@@ -1178,6 +1481,7 @@ class AppCore:
         self._set_follow(label, "operator choice")
 
     def _set_follow(self, label: str | None, why: str) -> None:
+        self.estimator.reset()
         if label == self.follower.label:
             return
         self.follower.set_label(label)

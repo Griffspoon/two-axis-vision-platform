@@ -3,9 +3,10 @@
 `model_manifest.json` pins what the application runs. The app checks each
 file's SHA-256 when a `sha256` value is present and refuses a mismatched file.
 
-## Person detector (required)
+## Person detector (optional)
 
-Enabled by default: **OpenCV HOG** (`"type": "opencv-hog"`). It is part of
+Off unless `detector.enabled` is `true` in `config.json`; doorway counting
+needs it. Configured by default: **OpenCV HOG** (`"type": "opencv-hog"`). It is part of
 OpenCV, needs no file, and lets the whole system run. It finds upright people
 reasonably well in good light but misses partial and small figures, so expect
 to replace it after the first replay tests.
@@ -18,7 +19,7 @@ class index, confidence threshold and **license** in the manifest. Check the
 license of the weights before you distribute the application; some popular
 detectors are AGPL-licensed.
 
-## Face detection and recognition (optional)
+## Face detection and recognition (needed for face follow)
 
 The head-view crop uses **YuNet**; optional labels use **SFace**. Both come
 from the OpenCV Zoo (github.com/opencv/opencv_zoo):

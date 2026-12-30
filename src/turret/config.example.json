@@ -7,7 +7,10 @@
     "controller.port: Windows -> COMx; Pi -> /dev/serial/by-id/usb-...; SIM -> built-in simulator.",
     "Set homing_commissioned to true only after the start region and homing path were verified;",
     "then a cold start with both devices present references both axes and goes to center.",
-    "follow: hfov_deg is the lens's horizontal field of view (measure it, see docs/COMMISSIONING.md); flip pan_dir / tilt_dir to -1 if the head turns away from the face."
+    "follow: hfov_deg is the lens's horizontal field of view (measure it, see docs/COMMISSIONING.md); flip pan_dir / tilt_dir to -1 if the head turns away from the face.",
+    "reference_mode: \"hall\" homes on the A3144 sensors; \"manual\" (no sensors) makes the position at connect 0,0 and \"Set current view as center\" re-zeroes there.",
+    "smooth: continuous tracking and sweep. Lower accel_deg_s2 if a motor clunks or skips; adjust camera_latency_s if the head overshoots. enabled false = the older move, stop, look behaviour.",
+    "detector.enabled: the body detector. Doorway entry/exit counting needs it set to true; tracking runs faster with it off."
   ],
   "camera": {
     "device": null,
@@ -33,7 +36,10 @@
       "M211 S0",
       "M84 S0",
       "M121",
-      "G90"
+      "G90",
+      "M203 X200 Y200",
+      "M201 X3000 Y3000",
+      "M204 P1500 T1500"
     ],
     "hall_poll_s": 0.5
   },
@@ -78,6 +84,7 @@
     }
   },
   "homing_commissioned": false,
+  "reference_mode": "hall",
   "motion": {
     "goto_speed_deg_s": 30.0,
     "stop_confirm_timeout_s": 3.0,
@@ -106,6 +113,7 @@
   },
   "detector": {
     "manifest": "models/model_manifest.json",
+    "enabled": false,
     "detect_width": 640
   },
   "tracking": {
@@ -126,7 +134,8 @@
   },
   "presence": {
     "confirm_frames": 2,
-    "loss_s": 0.5
+    "loss_s": 0.5,
+    "source": "bodies"
   },
   "view_check": {
     "auto_enabled": false,
@@ -143,7 +152,9 @@
     "similarity_threshold": 0.363,
     "min_votes": 3,
     "night_validated": false,
-    "every_n_frames": 3
+    "every_n_frames": 3,
+    "face_every_n_frames": 1,
+    "face_detect_width": 640
   },
   "clock": {
     "min_valid_year": 2025,
@@ -164,7 +175,54 @@
     "settle_s": 0.12,
     "lost_s": 2.0,
     "use_body_fallback": true,
-    "limit_margin_deg": 0.5
+    "limit_margin_deg": 0.5,
+    "limit_pan_deg": null,
+    "limit_tilt_deg": null
+  },
+  "sweep": {
+    "scan_when_no_route": true,
+    "scan_pan_deg": null,
+    "scan_tilt_deg": null,
+    "scan_pattern": "diagonal",
+    "scan_dwell_s": 1.5,
+    "scan_overlap": 0.25,
+    "scan_speed_deg_s": 60.0
+  },
+  "smooth": {
+    "enabled": true,
+    "segment_s": 0.04,
+    "lead_s": 0.12,
+    "steps_per_deg": [
+      53.333,
+      26.667
+    ],
+    "firmware_accel_deg_s2": 1500.0,
+    "max_speed_deg_s": [
+      120.0,
+      80.0
+    ],
+    "accel_deg_s2": [
+      500.0,
+      400.0
+    ],
+    "camera_latency_s": 0.06,
+    "follow_gain": 5.0,
+    "deadband_deg": 0.4,
+    "still_speed_deg_s": 1.5,
+    "filter_s": 0.07,
+    "predict_s": 0.3,
+    "coast_s": 0.2,
+    "jump_deg": 8.0,
+    "resync_s": 3.0,
+    "reacquire_s": 0.6,
+    "max_target_speed_deg_s": 120.0,
+    "lock_gate_deg": 6.0,
+    "lock_s": 1.0,
+    "sweep_speed_deg_s": 25.0,
+    "sweep_accel_deg_s2": 60.0,
+    "sweep_passes_per_tilt": 3.0,
+    "sweep_pan_deg": null,
+    "sweep_tilt_deg": null
   },
   "coverage": {
     "checkpoint_s": 10.0
